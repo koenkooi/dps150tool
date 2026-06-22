@@ -55,6 +55,22 @@ static inline int is_bit_set(int value, int bit) {
   return (value & (1 << bit)) != 0;
 }
 
+/**
+ * Clamp a device-reported payload length so it never exceeds the number of
+ * bytes actually read into the buffer (payload starts at offset 4).
+ * @param reported The length the device claims (buffer[3])
+ * @param bytes_read Total bytes read from the serial port
+ * @return A safe length in range [0, bytes_read - 4]
+ */
+static inline int clamp_len(int reported, int bytes_read) {
+  int avail = bytes_read - 4;
+  if (avail < 0)
+    avail = 0;
+  if (reported < 0)
+    reported = 0;
+  return reported < avail ? reported : avail;
+}
+
 int serial_fd;
 char *device = "/dev/ttyUSB0";
 int debug; // Debug flag
@@ -74,15 +90,29 @@ int open_serial(const char *device) {
     return -1;
   }
 
-  tcgetattr(serial_fd, &options);
+  if (tcgetattr(serial_fd, &options) != 0) {
+    perror("tcgetattr");
+    close(serial_fd);
+    serial_fd = -1;
+    return -1;
+  }
   cfsetispeed(&options, B115200);
   cfsetospeed(&options, B115200);
   options.c_cflag = CS8 | CLOCAL | CREAD;
   options.c_iflag = IGNPAR;
   options.c_oflag = 0;
   options.c_lflag = 0;
+  /* Bounded read: return after VTIME*0.1s of inactivity rather than blocking
+   * forever when the device sends nothing. */
+  options.c_cc[VMIN] = 0;
+  options.c_cc[VTIME] = 10; /* 1.0s inter-byte timeout */
   tcflush(serial_fd, TCIFLUSH);
-  tcsetattr(serial_fd, TCSANOW, &options);
+  if (tcsetattr(serial_fd, TCSANOW, &options) != 0) {
+    perror("tcsetattr");
+    close(serial_fd);
+    serial_fd = -1;
+    return -1;
+  }
 
   return 0;
 }
@@ -110,7 +140,10 @@ void send_command(uint8_t c1, uint8_t c2, uint8_t c3, uint8_t *c5, uint8_t c4) {
   command[3] = c4;
   memcpy(&command[4], c5, c4);
   command[4 + c4] = c6;
-  (void)write(serial_fd, command, sizeof(command));
+  ssize_t written = write(serial_fd, command, sizeof(command));
+  if (written != (ssize_t)sizeof(command)) {
+    perror("Error writing to serial port");
+  }
   usleep(50000);
 }
 
@@ -179,13 +212,16 @@ void receive_response(int response_type) {
         }
         break;
       case 222:
-        print_printable_string("Device Model: ", &buffer[4], buffer[3]);
+        print_printable_string("Device Model: ", &buffer[4],
+                               clamp_len(buffer[3], bytes_read));
         break;
       case 223:
-        print_printable_string("Hardware Version: ", &buffer[4], buffer[3]);
+        print_printable_string("Hardware Version: ", &buffer[4],
+                               clamp_len(buffer[3], bytes_read));
         break;
       case 224:
-        print_printable_string("Firmware Version: ", &buffer[4], buffer[3]);
+        print_printable_string("Firmware Version: ", &buffer[4],
+                               clamp_len(buffer[3], bytes_read));
         break;
       default:
         printf("Unknown response\n");
@@ -265,6 +301,19 @@ void get_firmware_version() {
 }
 
 /**
+ * Enable or disable real-time metering (voltage/current/power streaming)
+ * @param state 1 to enable, 0 to disable
+ */
+void set_metering(uint8_t state) { set_byte_value(METERING_ENABLE, state); }
+
+/**
+ * Request a combined voltage/current/power reading from the device
+ */
+void get_voltage_current_power() {
+  send_command(HEADER_OUTPUT, CMD_GET, VOLTAGE_CURRENT_POWER_GET, 0, 0);
+}
+
+/**
  * Initialize the power supply communition
  */
 void init_device() {
@@ -298,6 +347,44 @@ void usage(const char *program_name) {
   exit(EXIT_FAILURE);
 }
 
+/**
+ * Parse a floating point argument and validate it against a range.
+ * @param s The string to parse
+ * @param min Minimum allowed value (inclusive)
+ * @param max Maximum allowed value (inclusive)
+ * @param out Where to store the parsed value on success
+ * @return 0 on success, -1 on parse error or out-of-range
+ */
+int parse_float(const char *s, float min, float max, float *out) {
+  char *end;
+  errno = 0;
+  float v = strtof(s, &end);
+  if (end == s || *end != '\0' || errno != 0)
+    return -1;
+  if (v < min || v > max)
+    return -1;
+  *out = v;
+  return 0;
+}
+
+/**
+ * Parse a 0/1 flag argument.
+ * @param s The string to parse
+ * @param out Where to store the parsed value (0 or 1) on success
+ * @return 0 on success, -1 if not exactly "0" or "1"
+ */
+int parse_flag(const char *s, int *out) {
+  if (strcmp(s, "0") == 0) {
+    *out = 0;
+    return 0;
+  }
+  if (strcmp(s, "1") == 0) {
+    *out = 1;
+    return 0;
+  }
+  return -1;
+}
+
 int main(int argc, char *argv[]) {
   float voltage = -1.0, current = -1.0;
   int output = -1, ovp = -1, ocp = -1, get_voltage = 0, get_current = 0,
@@ -316,16 +403,28 @@ int main(int argc, char *argv[]) {
       device = optarg;
       break;
     case 'u':
-      voltage = atof(optarg);
+      if (parse_float(optarg, 0.0f, 30.0f, &voltage) != 0) {
+        fprintf(stderr, "Invalid voltage '%s' (expected 0.0 to 30.0)\n", optarg);
+        exit(EXIT_FAILURE);
+      }
       break;
     case 'i':
-      current = atof(optarg);
+      if (parse_float(optarg, 0.0f, 5.0f, &current) != 0) {
+        fprintf(stderr, "Invalid current '%s' (expected 0.0 to 5.0)\n", optarg);
+        exit(EXIT_FAILURE);
+      }
       break;
     case 'x':
-      ovp = atoi(optarg);
+      if (parse_flag(optarg, &ovp) != 0) {
+        fprintf(stderr, "Invalid OVP value '%s' (expected 0 or 1)\n", optarg);
+        exit(EXIT_FAILURE);
+      }
       break;
     case 'y':
-      ocp = atoi(optarg);
+      if (parse_flag(optarg, &ocp) != 0) {
+        fprintf(stderr, "Invalid OCP value '%s' (expected 0 or 1)\n", optarg);
+        exit(EXIT_FAILURE);
+      }
       break;
     case 'U':
       get_voltage = 1;
@@ -340,7 +439,10 @@ int main(int argc, char *argv[]) {
       get_info = 1;
       break;
     case 'o':
-      output = atoi(optarg);
+      if (parse_flag(optarg, &output) != 0) {
+        fprintf(stderr, "Invalid output value '%s' (expected 0 or 1)\n", optarg);
+        exit(EXIT_FAILURE);
+      }
       break;
     case 'z':
       disconnect = 0;
@@ -372,8 +474,11 @@ int main(int argc, char *argv[]) {
   if (ocp >= 0)
     set_ocp(ocp);
 
-  if (get_voltage || get_current || get_power)
+  if (get_voltage || get_current || get_power) {
+    set_metering(1);
+    get_voltage_current_power();
     receive_response(get_voltage + get_current + get_power);
+  }
   if (get_info) {
     get_model_name();
     receive_response(7);
